@@ -1,0 +1,132 @@
+import asyncio
+import os
+from pathlib import Path
+from contextlib import suppress
+import discord
+from discord import app_commands
+from dotenv import load_dotenv
+from member_logs import LEAVE, make_embed
+
+load_dotenv()
+ID = int(os.environ['GUILD_ID'])
+TARGET = discord.Object(id=ID)
+STATE = Path(f'leave-{ID}.txt')
+lock = asyncio.Lock()
+intents = discord.Intents.default()
+intents.members = True
+
+class Migration(discord.Client):
+    async def setup_hook(self):
+        await tree.sync(guild=TARGET)
+
+bot = Migration(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+tree = app_commands.CommandTree(bot)
+
+def owner(i):
+    return i.guild_id == ID and i.guild is not None and i.user.id == i.guild.owner_id
+
+def snapshot(channels):
+    return {(c.id, c.name, c.type, c.category_id) for c in channels}
+
+async def migrate(g, expected, caller):
+    old = await g.fetch_channels()
+    fresh = await bot.fetch_guild(ID)
+    if g.id != ID or fresh.owner_id != caller or snapshot(old) != expected:
+        return '소유자 또는 채널 구성이 변경되어 중단했습니다.'
+    if 'COMMUNITY' in fresh.features:
+        return '커뮤니티 필수 채널이 있어 중단했습니다. 커뮤니티 설정을 확인하세요.'
+    if STATE.exists():
+        return '이미 이전을 시작한 서버입니다. 중복 삭제를 차단했습니다.'
+    if not g.me.guild_permissions.administrator and not all(
+        c.permissions_for(g.me).manage_channels and c.permissions_for(g.me).view_channel for c in old
+    ):
+        return '기존 채널 전체에 대한 보기 및 관리 권한이 필요합니다.'
+    reason = f'서버이전 승인자 {caller}'
+    private = {g.default_role: discord.PermissionOverwrite(view_channel=False),
+               g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True)}
+    public = {g.default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False,
+              create_public_threads=False, create_private_threads=False, send_messages_in_threads=False),
+              g.me: private[g.me]}
+    log = await g.create_text_channel(LEAVE, overwrites=private, reason=reason)
+    notice = await g.create_text_channel('서버이전', overwrites=public, reason=reason)
+    keep = {log.id, notice.id}
+    current = await g.fetch_channels()
+    if snapshot([c for c in current if c.id not in keep]) != expected or not keep <= {c.id for c in current}:
+        return '채널 구성이 바뀌어 기존 채널 삭제를 취소했습니다.'
+    if not all(c.permissions_for(g.me).send_messages and c.permissions_for(g.me).embed_links for c in (log, notice)):
+        return '새 채널 전송 권한 부족으로 기존 채널 삭제를 취소했습니다.'
+    with STATE.open('x') as f:
+        f.write(str(log.id))
+    for channel in sorted(old, key=lambda c: c.type == discord.ChannelType.category):
+        try:
+            await channel.delete(reason=reason)
+        except discord.NotFound:
+            continue
+        except discord.HTTPException as exc:
+            return f'삭제 중단 · 채널 {channel.id} · 오류 {exc.code}. 이미 삭제한 채널은 복구되지 않습니다.'
+    remaining = await g.fetch_channels()
+    if {c.id for c in remaining} != keep:
+        return '최종 채널 구성이 예상과 다릅니다. 남은 채널을 확인하세요.'
+    await log.edit(position=0, reason=reason)
+    return '이전 완료 · 퇴장로그와 서버이전만 남았습니다.'
+
+class Confirm(discord.ui.View):
+    def __init__(self, channels):
+        super().__init__(timeout=60)
+        self.expected = snapshot(channels)
+
+    @discord.ui.button(label='기존 채널과 대화 영구 삭제', style=discord.ButtonStyle.danger)
+    async def approve(self, i: discord.Interaction, button: discord.ui.Button):
+        if not owner(i) or lock.locked() or self.is_finished():
+            return await i.response.send_message('실행할 수 없습니다.', ephemeral=True)
+        self.stop()
+        async with lock:
+            await i.response.edit_message(content='이전 작업을 시작합니다.', view=None)
+            try:
+                result = await migrate(i.guild, self.expected, i.user.id)
+            except (discord.DiscordException, OSError, ValueError) as exc:
+                result = f'작업 중단 · {exc}. 일부 변경이 남아 있을 수 있습니다.'
+            print(result, flush=True)
+            with suppress(discord.HTTPException):
+                await i.user.send(result)
+            with suppress(discord.HTTPException):
+                await i.edit_original_response(content=result, view=None)
+
+    @discord.ui.button(label='취소')
+    async def cancel(self, i: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await i.response.edit_message(content='취소했습니다.', view=None)
+
+@tree.command(name='서버이전', description='채널 전체 삭제 전 대상 확인', guild=TARGET)
+@app_commands.default_permissions(administrator=True)
+async def preview(i: discord.Interaction):
+    if not owner(i) or STATE.exists() or lock.locked():
+        return await i.response.send_message('지정 서버 소유자만 최초 1회 실행할 수 있습니다.', ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    try:
+        channels = await i.guild.fetch_channels()
+    except (discord.DiscordException, ValueError):
+        return await i.followup.send('전체 채널 조회 실패로 중단했습니다.', ephemeral=True)
+    categories = sum(c.type == discord.ChannelType.category for c in channels)
+    await i.followup.send(f'**{discord.utils.escape_markdown(i.guild.name)}** ({ID})\n'
+        f'기존 카테고리 {categories}개와 채널 {len(channels)-categories}개, 그 안의 스레드와 대화가 영구 삭제됩니다.\n'
+        '새 퇴장로그와 서버이전만 남습니다. 복구할 수 없습니다. 60초 이내에 결정하세요.',
+        view=Confirm(channels), ephemeral=True)
+
+@bot.event
+async def on_member_remove(member):
+    if member.guild.id != ID or not STATE.exists():
+        return
+    channel = member.guild.get_channel(int(STATE.read_text()))
+    if not isinstance(channel, discord.TextChannel):
+        return
+    now = discord.utils.utcnow()
+    count = member.guild.member_count
+    banner = None
+    with suppress(discord.HTTPException):
+        banner = (await bot.fetch_user(member.id)).banner
+    await channel.send(embed=make_embed(member, False, now, banner=banner, member_count=count),
+                       allowed_mentions=discord.AllowedMentions.none())
+
+if __name__ == '__main__':
+    bot.run(os.environ['DISCORD_TOKEN'])
