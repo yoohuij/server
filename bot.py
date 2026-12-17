@@ -120,7 +120,7 @@ async def finish_creation(g, reason):
             PENDING.write_text('sending')
             await notice.send(message, allowed_mentions=discord.AllowedMentions(
                 everyone=True, users=False, roles=False, replied_user=False))
-             await asyncio.sleep(1)
+            await asyncio.sleep(1)
     DRAFT.unlink()
     PENDING.unlink()
     return '이전 완료 · 서버이전 채널에 전체 공지를 전송했습니다.'
