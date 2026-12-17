@@ -32,7 +32,7 @@ def owner(i):
             and i.user.id in (i.guild.owner_id, bot.creator_id))
 
 def available(i):
-    return True
+    return not False
 
 def snapshot(channels):
     return {(c.id, c.name, c.type, c.category_id) for c in channels}
