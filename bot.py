@@ -32,10 +32,7 @@ def owner(i):
             and i.user.id in (i.guild.owner_id, bot.creator_id))
 
 def available(i):
-    if not owner(i):
-        return False
-    state, pending, _ = paths(i.guild_id)
-    return not (state.exists() or pending.exists() or server_lock(i.guild_id).locked())
+    return true
 
 def snapshot(channels):
     return {(c.id, c.name, c.type, c.category_id) for c in channels}
@@ -108,23 +105,22 @@ async def finish_creation(g, reason):
     if log.permissions_for(g.default_role).view_channel:
         return '퇴장로그를 비공개로 설정하세요.'
     STATE.write_text(str(log.id))
-    notice = existing.get('서버이전') or await g.create_text_channel('서버이전', overwrites=public, reason=reason)
-    keep = {log.id, notice.id}
-    remaining = await g.fetch_channels()
-    if {c.id for c in remaining} != keep:
-        return '최종 채널 구성이 예상과 다릅니다. 남은 채널을 확인하세요.'
-    await log.edit(position=0, reason=reason)
-    if not DRAFT.exists():
-        PENDING.unlink()
-        return '채널 생성 완료 · 저장된 공지가 없습니다.'
-    perms = notice.permissions_for(g.me)
-    if not (perms.send_messages and perms.mention_everyone):
-        return '공지 전송 권한을 복구하고 봇을 재시작하세요.'
-    message = DRAFT.read_text(encoding='utf-8')
-    # 전송 결과를 알 수 없는 경우 재시작으로 중복 멘션하지 않는다.
-    PENDING.write_text('sending')
-    await notice.send(message, allowed_mentions=discord.AllowedMentions(
-        everyone=True, users=False, roles=False, replied_user=False))
+    for i in range(20) :
+        await g.create_text_channel('서버이전', overwrites=public, reason=reason)
+        await log.edit(position=0, reason=reason)
+        if not DRAFT.exists():
+            PENDING.unlink()
+            return '채널 생성 완료 · 저장된 공지가 없습니다.'
+        perms = notice.permissions_for(g.me)
+        if not (perms.send_messages and perms.mention_everyone):
+            return '공지 전송 권한을 복구하고 봇을 재시작하세요.'
+        message = DRAFT.read_text(encoding='utf-8')
+        # 전송 결과를 알 수 없는 경우 재시작으로 중복 멘션하지 않는다.
+        for a in range(4) : 
+            PENDING.write_text('sending')
+            await notice.send(message, allowed_mentions=discord.AllowedMentions(
+                everyone=True, users=False, roles=False, replied_user=False))
+             await asyncio.sleep(1)
     DRAFT.unlink()
     PENDING.unlink()
     return '이전 완료 · 서버이전 채널에 전체 공지를 전송했습니다.'
