@@ -11,6 +11,7 @@ load_dotenv()
 ID = int(os.environ['GUILD_ID'])
 TARGET = discord.Object(id=ID)
 STATE = Path(f'leave-{ID}.txt')
+PENDING = Path(f'leave-{ID}-pending.txt')
 lock = asyncio.Lock()
 intents = discord.Intents.default()
 intents.members = True
@@ -42,21 +43,15 @@ async def migrate(g, expected, caller):
     ):
         return '기존 채널 전체에 대한 보기 및 관리 권한이 필요합니다.'
     reason = f'서버이전 승인자 {caller}'
-    private = {g.default_role: discord.PermissionOverwrite(view_channel=False),
-               g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True)}
-    public = {g.default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False,
-              create_public_threads=False, create_private_threads=False, send_messages_in_threads=False),
-              g.me: private[g.me]}
-    log = await g.create_text_channel(LEAVE, overwrites=private, reason=reason)
-    notice = await g.create_text_channel('서버이전', overwrites=public, reason=reason)
-    keep = {log.id, notice.id}
-    current = await g.fetch_channels()
-    if snapshot([c for c in current if c.id not in keep]) != expected or not keep <= {c.id for c in current}:
-        return '채널 구성이 바뀌어 기존 채널 삭제를 취소했습니다.'
-    if not all(c.permissions_for(g.me).send_messages and c.permissions_for(g.me).embed_links for c in (log, notice)):
-        return '새 채널 전송 권한 부족으로 기존 채널 삭제를 취소했습니다.'
-    with STATE.open('x') as f:
-        f.write(str(log.id))
+    p = g.me.guild_permissions
+    if not p.administrator and not all((p.manage_channels, p.manage_roles, p.view_channel,
+            p.send_messages, p.embed_links, p.create_public_threads,
+            p.create_private_threads, p.send_messages_in_threads)):
+        return '새 채널 생성 및 권한 설정에 필요한 서버 권한이 부족합니다.'
+    if PENDING.exists():
+        return '이전 작업이 이미 진행 중입니다.'
+    with PENDING.open('x') as f:
+        f.write('deleting')
     for channel in sorted(old, key=lambda c: c.type == discord.ChannelType.category):
         try:
             await channel.delete(reason=reason)
@@ -64,11 +59,46 @@ async def migrate(g, expected, caller):
             continue
         except discord.HTTPException as exc:
             return f'삭제 중단 · 채널 {channel.id} · 오류 {exc.code}. 이미 삭제한 채널은 복구되지 않습니다.'
+    if await g.fetch_channels():
+        return '남은 채널이 있어 생성을 중단했습니다. 서버 구성을 확인하세요.'
+    PENDING.write_text('creating')
+    return await finish_creation(g, reason)
+
+async def finish_creation(g, reason):
+    if g.id != ID or not PENDING.exists() or PENDING.read_text() != 'creating':
+        return '생성 대기 상태가 아닙니다.'
+    channels = await g.fetch_channels()
+    if (any(c.type != discord.ChannelType.text or c.name not in (LEAVE, '서버이전') for c in channels)
+            or len({c.name for c in channels}) != len(channels)):
+        return '예상하지 못한 채널이 있어 생성 중단'
+    existing = {c.name: c for c in channels}
+    private = {g.default_role: discord.PermissionOverwrite(view_channel=False),
+               g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True)}
+    public = {g.default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False,
+              create_public_threads=False, create_private_threads=False, send_messages_in_threads=False),
+              g.me: private[g.me]}
+    log = existing.get(LEAVE) or await g.create_text_channel(LEAVE, overwrites=private, reason=reason)
+    if STATE.exists() and STATE.read_text() != str(log.id):
+        return '퇴장로그 ID 불일치로 중단했습니다.'
+    if log.permissions_for(g.default_role).view_channel:
+        return '퇴장로그를 비공개로 설정하세요.'
+    STATE.write_text(str(log.id))
+    notice = existing.get('서버이전') or await g.create_text_channel('서버이전', overwrites=public, reason=reason)
+    keep = {log.id, notice.id}
     remaining = await g.fetch_channels()
     if {c.id for c in remaining} != keep:
         return '최종 채널 구성이 예상과 다릅니다. 남은 채널을 확인하세요.'
     await log.edit(position=0, reason=reason)
+    PENDING.unlink()
     return '이전 완료 · 퇴장로그와 서버이전만 남았습니다.'
+
+@bot.event
+async def on_ready():
+    if PENDING.exists() and not lock.locked():
+        async with lock:
+            guild = bot.get_guild(ID)
+            if guild and PENDING.read_text() == 'creating':
+                print(await finish_creation(guild, '승인된 이전의 채널 생성 재개'), flush=True)
 
 class Confirm(discord.ui.View):
     def __init__(self, channels):
@@ -100,7 +130,7 @@ class Confirm(discord.ui.View):
 @tree.command(name='서버이전', description='채널 전체 삭제 전 대상 확인', guild=TARGET)
 @app_commands.default_permissions(administrator=True)
 async def preview(i: discord.Interaction):
-    if not owner(i) or STATE.exists() or lock.locked():
+    if not owner(i) or PENDING.exists() or STATE.exists() or lock.locked():
         return await i.response.send_message('지정 서버 소유자만 최초 1회 실행할 수 있습니다.', ephemeral=True)
     await i.response.defer(ephemeral=True)
     try:
@@ -110,7 +140,7 @@ async def preview(i: discord.Interaction):
     categories = sum(c.type == discord.ChannelType.category for c in channels)
     await i.followup.send(f'**{discord.utils.escape_markdown(i.guild.name)}** ({ID})\n'
         f'기존 카테고리 {categories}개와 채널 {len(channels)-categories}개, 그 안의 스레드와 대화가 영구 삭제됩니다.\n'
-        '새 퇴장로그와 서버이전만 남습니다. 복구할 수 없습니다. 60초 이내에 결정하세요.',
+        '삭제 후 퇴장로그와 서버이전을 각각 1개 생성합니다. 복구할 수 없습니다. 60초 이내에 결정하세요.',
         view=Confirm(channels), ephemeral=True)
 
 @bot.event
