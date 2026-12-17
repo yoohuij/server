@@ -37,6 +37,39 @@ def available(i):
     state, pending, _ = paths(i.guild_id)
     return not (state.exists() or pending.exists() or server_lock(i.guild_id).locked())
 
+def protected_report(rows):
+    """Read-only report. Never pass raw channel records to migration."""
+    names = {int(r['id']): r.get('name') or '이름 없음' for r in rows}
+    protected = {}
+    for row in rows:
+        kind = int(row['type'])
+        if kind in (0, 2, 4, 13):
+            continue
+        protected[int(row['id'])] = f'유형 {kind}'
+        if row.get('parent_id'):
+            protected.setdefault(int(row['parent_id']), '상위 카테고리')
+    if not protected:
+        return '보호 유형을 확인하지 못했습니다. 기존 채널을 그대로 유지했습니다.'
+    lines = [f'**보호 대상 {len(protected)}개** · 기존 채널을 그대로 유지했습니다.']
+    for uid, label in list(protected.items())[:8]:
+        name = discord.utils.escape_markdown(names.get(uid, '이름 확인 불가')[:50])
+        lines.append(f'• {name} ({label}) · {uid}')
+    if len(protected) > 8:
+        lines.append(f'외 {len(protected)-8}개')
+    return '\n'.join(lines)
+
+async def report_only(i):
+    try:
+        rows = await i.guild._state.http.get_all_guild_channels(i.guild.id)
+        report = protected_report(rows)
+    except (discord.DiscordException, AttributeError, KeyError, TypeError, ValueError) as exc:
+        print(f'보호 대상 확인 실패 {type(exc).__name__}', flush=True)
+        report = '보호 대상 확인 실패 · 채널을 변경하지 않았습니다.'
+    return await i.followup.send(report, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+def needs_protection(channels):
+    return any(c.type.value not in (0, 2, 4, 13) for c in channels)
+
 def snapshot(channels):
     return {(c.id, c.name, c.type, c.category_id) for c in channels}
 
@@ -51,7 +84,12 @@ def announcement(text):
 
 async def migrate(g, expected, caller, message):
     STATE, PENDING, DRAFT = paths(g.id)
-    old = await g.fetch_channels()
+    try:
+        old = await g.fetch_channels()
+    except discord.InvalidData:
+        return '미지원 채널 감지 · 삭제 전에 중단했습니다.'
+    if needs_protection(old):
+        return '보호 대상 감지 · 삭제 전에 중단했습니다.'
     fresh = await bot.fetch_guild(g.id)
     if fresh.id != g.id or caller not in (fresh.owner_id, bot.creator_id) or snapshot(old) != expected:
         return '소유자 또는 채널 구성이 변경되어 중단했습니다.'
@@ -203,6 +241,10 @@ async def show_preview(i, text):
     await i.response.defer(ephemeral=True)
     try:
         channels = await i.guild.fetch_channels()
+        if needs_protection(channels):
+            return await report_only(i)
+    except discord.InvalidData:
+        return await report_only(i)
     except (discord.DiscordException, ValueError):
         return await i.followup.send('전체 채널 조회 실패로 중단했습니다.', ephemeral=True)
     categories = sum(c.type == discord.ChannelType.category for c in channels)
